@@ -22,6 +22,11 @@ log_info() { echo -e "${GREEN}[INFO] $*${PLAIN}"; }
 log_warn() { echo -e "${YELLOW}[WARN] $*${PLAIN}"; }
 log_err()  { echo -e "${RED}[ERROR] $*${PLAIN}"; }
 
+pause_menu() {
+    echo ""
+    read -rp "Press Enter to return to menu..." _ || exit 0
+}
+
 # Check root privilege
 check_root() {
     if [[ $EUID -ne 0 ]]; then
@@ -96,8 +101,10 @@ restart() {
 }
 
 show_logs() {
-    echo -e "${CYAN}Streaming Nexus logs (Press Ctrl+C to exit)...${PLAIN}"
+    echo -e "${CYAN}Streaming Nexus logs (Press Ctrl+C to return to menu)...${PLAIN}"
+    trap ':' INT
     journalctl -u "${SERVICE_NAME}" -f -n 100 --no-pager
+    trap - INT
 }
 
 # ------------------------------------------------------------------------------
@@ -204,7 +211,8 @@ issue_ssl_cloudflare() {
 }
 
 ssl_menu() {
-    echo -e "
+    while true; do
+        echo -e "
 ${CYAN}--- SSL Certificate Management ---${PLAIN}
   ${GREEN}1.${PLAIN} Issue SSL for Domain (Standalone Port 80)
   ${GREEN}2.${PLAIN} Issue SSL via Cloudflare DNS API (Wildcard support)
@@ -212,15 +220,17 @@ ${CYAN}--- SSL Certificate Management ---${PLAIN}
   ${GREEN}4.${PLAIN} List Installed Certificates
   ${GREEN}0.${PLAIN} Back to Main Menu
 "
-    read -rp "Select option [0-4]: " ssl_opt
-    case "$ssl_opt" in
-        1) issue_ssl_domain ;;
-        2) issue_ssl_cloudflare ;;
-        3) ~/.acme.sh/acme.sh --renew-all --force ;;
-        4) ls -la "${CERT_DIR}" 2>/dev/null || echo "No certificates found." ;;
-        0) return ;;
-        *) log_err "Invalid selection" ;;
-    esac
+        read -rp "Select option [0-4]: " ssl_opt || return 0
+        case "$ssl_opt" in
+            1) issue_ssl_domain ;;
+            2) issue_ssl_cloudflare ;;
+            3) ~/.acme.sh/acme.sh --renew-all --force ;;
+            4) ls -la "${CERT_DIR}" 2>/dev/null || echo "No certificates found." ;;
+            0) return 0 ;;
+            *) log_err "Invalid selection" ;;
+        esac
+        pause_menu
+    done
 }
 
 # ------------------------------------------------------------------------------
@@ -284,15 +294,16 @@ update_panel() {
 # Main Interactive CLI Menu
 # ------------------------------------------------------------------------------
 show_menu() {
-    clear
-    echo -e "
+    while true; do
+        clear
+        echo -e "
 ${PURPLE}╔═══════════════════════════════════════════════════════╗
 ║               ${CYAN}NEXUS CONTROL PANEL CLI${PURPLE}                 ║
 ║           High-Performance & Minimal Footprint        ║
 ╚═══════════════════════════════════════════════════════╝${PLAIN}
 "
-    status
-    echo -e "
+        status
+        echo -e "
 ${GREEN} 1.${PLAIN} Start Nexus
 ${GREEN} 2.${PLAIN} Stop Nexus
 ${GREEN} 3.${PLAIN} Restart Nexus
@@ -311,36 +322,39 @@ ${GREEN}13.${PLAIN} Uninstall Nexus
 ─────────────────────────────────────────────────────────
 ${RED} 0.${PLAIN} Exit
 "
-    read -rp "Please enter selection [0-13]: " opt
-    case "$opt" in
-        1) start ;;
-        2) stop ;;
-        3) restart ;;
-        4) status ;;
-        5) show_logs ;;
-        6) change_port ;;
-        7) reset_credentials ;;
-        8) ssl_menu ;;
-        9) enable_bbr ;;
-        10) systemctl enable "${SERVICE_NAME}" && log_info "Autostart enabled." ;;
-        11) systemctl disable "${SERVICE_NAME}" && log_info "Autostart disabled." ;;
-        12) update_panel ;;
-        13) 
-            read -rp "Are you sure you want to uninstall Nexus? (y/N): " confirm
-            if [[ "$confirm" =~ ^[Yy]$ ]]; then
-                systemctl stop "${SERVICE_NAME}" 2>/dev/null
-                systemctl disable "${SERVICE_NAME}" 2>/dev/null
-                rm -f "/etc/systemd/system/${SERVICE_NAME}.service"
-                systemctl daemon-reload
-                rm -rf "${NEXUS_DIR}"
-                rm -f "/usr/bin/nexus"
-                log_info "Nexus has been completely uninstalled."
-                exit 0
-            fi
-            ;;
-        0) exit 0 ;;
-        *) log_err "Invalid selection!" ;;
-    esac
+        read -rp "Please enter selection [0-13]: " opt || exit 0
+        echo ""
+        case "$opt" in
+            1) start ;;
+            2) stop ;;
+            3) restart ;;
+            4) status ;;
+            5) show_logs ;;
+            6) change_port ;;
+            7) reset_credentials ;;
+            8) ssl_menu; continue ;;
+            9) enable_bbr ;;
+            10) systemctl enable "${SERVICE_NAME}" && log_info "Autostart enabled." ;;
+            11) systemctl disable "${SERVICE_NAME}" && log_info "Autostart disabled." ;;
+            12) update_panel ;;
+            13)
+                read -rp "Are you sure you want to uninstall Nexus? (y/N): " confirm
+                if [[ "$confirm" =~ ^[Yy]$ ]]; then
+                    systemctl stop "${SERVICE_NAME}" 2>/dev/null
+                    systemctl disable "${SERVICE_NAME}" 2>/dev/null
+                    rm -f "/etc/systemd/system/${SERVICE_NAME}.service"
+                    systemctl daemon-reload
+                    rm -rf "${NEXUS_DIR}"
+                    rm -f "/usr/bin/nexus"
+                    log_info "Nexus has been completely uninstalled."
+                    exit 0
+                fi
+                ;;
+            0) exit 0 ;;
+            *) log_err "Invalid selection!" ;;
+        esac
+        pause_menu
+    done
 }
 
 # Process direct arguments if supplied (e.g., 'nexus start')
