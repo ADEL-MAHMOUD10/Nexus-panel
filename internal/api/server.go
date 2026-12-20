@@ -1019,7 +1019,11 @@ func (s *Server) applyXrayConfig() error {
 		configPath = s.processManager.GetConfigPath()
 	}
 	apiPort := 62789
-	return xray.SaveAndApplyConfig(s.db, apiPort, configPath, s.processManager)
+	err := xray.SaveAndApplyConfig(s.db, apiPort, configPath, s.processManager)
+	if err == nil && s.xrayController != nil {
+		s.xrayController.ResetStatsBaseline()
+	}
+	return err
 }
 
 func (s *Server) handleGetInbound(w http.ResponseWriter, r *http.Request) {
@@ -1892,6 +1896,9 @@ func (s *Server) handleRestartXray(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "message": err.Error()})
 		return
 	}
+	if s.xrayController != nil {
+		s.xrayController.ResetStatsBaseline()
+	}
 	logger.Infof("NEXUS: xray-core restarted successfully")
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
 }
@@ -2215,6 +2222,9 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = s.processManager.Restart()
+		if s.xrayController != nil {
+			s.xrayController.ResetStatsBaseline()
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
 }
@@ -2318,6 +2328,8 @@ func (s *Server) handleImportBackup(w http.ResponseWriter, r *http.Request) {
 	configPath := filepath.Join(baseDir, "bin", "config.json")
 	if err := xray.SaveAndApplyConfig(s.db, 62789, configPath, s.processManager); err != nil {
 		logger.Warningf("NEXUS: notice reloading xray after restore: %v", err)
+	} else if s.xrayController != nil {
+		s.xrayController.ResetStatsBaseline()
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -2402,12 +2414,23 @@ func (s *Server) handleServerStatus(w http.ResponseWriter, r *http.Request) {
 		osInfo = hInfo.Platform + " " + hInfo.PlatformVersion
 	}
 
-	// Network Traffic Counters & Speed calculation
-	ioCounters, _ := psNet.IOCounters(false)
+	// Network Traffic Counters & Speed calculation (exclude loopback so localhost proxy/API traffic isn't double-counted)
 	var bytesSent, bytesRecv uint64
-	if len(ioCounters) > 0 {
-		bytesSent = ioCounters[0].BytesSent
-		bytesRecv = ioCounters[0].BytesRecv
+	if perNic, err := psNet.IOCounters(true); err == nil && len(perNic) > 0 {
+		for _, nic := range perNic {
+			name := strings.ToLower(strings.TrimSpace(nic.Name))
+			if name == "lo" || strings.HasPrefix(name, "loopback") || strings.Contains(name, "isatap") {
+				continue
+			}
+			bytesSent += nic.BytesSent
+			bytesRecv += nic.BytesRecv
+		}
+	}
+	if bytesSent == 0 && bytesRecv == 0 {
+		if ioCounters, err := psNet.IOCounters(false); err == nil && len(ioCounters) > 0 {
+			bytesSent = ioCounters[0].BytesSent
+			bytesRecv = ioCounters[0].BytesRecv
+		}
 	}
 
 	s.netMu.Lock()
@@ -2417,9 +2440,13 @@ func (s *Server) handleServerStatus(w http.ResponseWriter, r *http.Request) {
 		if dt >= 0.5 {
 			if bytesSent >= s.lastBytesSent {
 				s.speedUp = float64(bytesSent-s.lastBytesSent) / dt
+			} else {
+				s.speedUp = 0
 			}
 			if bytesRecv >= s.lastBytesRecv {
 				s.speedDown = float64(bytesRecv-s.lastBytesRecv) / dt
+			} else {
+				s.speedDown = 0
 			}
 			s.lastBytesSent = bytesSent
 			s.lastBytesRecv = bytesRecv

@@ -48,20 +48,22 @@ type UserTraffic struct {
 
 // ClientSpeed holds real-time transfer rate for a user
 type ClientSpeed struct {
-	UpSpeed   float64 `json:"upSpeed"`   // Bytes/sec
-	DownSpeed float64 `json:"downSpeed"` // Bytes/sec
-	LastSeen  int64   `json:"lastSeen"`
+	UpSpeed      float64   `json:"upSpeed"`   // Bytes/sec
+	DownSpeed    float64   `json:"downSpeed"` // Bytes/sec
+	LastSeen     int64     `json:"lastSeen"`
+	LastSeenTime time.Time `json:"-"`
 }
 
 // Controller manages the Xray-core instance via its internal gRPC API
 type Controller struct {
-	mu            sync.Mutex
-	apiAddress    string
-	conn          *grpc.ClientConn
-	handlerClient command.HandlerServiceClient
-	statsClient   statsService.StatsServiceClient
-	lastStats     map[string]int64
-	isConnected   bool
+	mu               sync.Mutex
+	apiAddress       string
+	conn             *grpc.ClientConn
+	handlerClient    command.HandlerServiceClient
+	statsClient      statsService.StatsServiceClient
+	lastStats        map[string]int64
+	statsInitialized bool
+	isConnected      bool
 
 	onlineMu     sync.RWMutex
 	lastSeenMap  map[string]int64
@@ -143,6 +145,7 @@ func (c *Controller) AddVlessUser(inboundTag, email, userID, flow string) error 
 		Operation: serial.ToTypedMessage(&command.AddUserOperation{
 			User: &protocol.User{
 				Email:   email,
+				Level:   0,
 				Account: serial.ToTypedMessage(account),
 			},
 		}),
@@ -176,6 +179,7 @@ func (c *Controller) AddTrojanUser(inboundTag, email, password string) error {
 		Operation: serial.ToTypedMessage(&command.AddUserOperation{
 			User: &protocol.User{
 				Email:   email,
+				Level:   0,
 				Account: serial.ToTypedMessage(account),
 			},
 		}),
@@ -214,6 +218,21 @@ func (c *Controller) RemoveUser(inboundTag, email string) error {
 	return nil
 }
 
+// ResetStatsBaseline clears cached stat baselines and speeds (e.g. after Xray core restarts)
+// so counters from the new Xray process are tracked accurately starting from zero.
+func (c *Controller) ResetStatsBaseline() {
+	c.mu.Lock()
+	c.lastStats = make(map[string]int64)
+	c.statsInitialized = true
+	c.isConnected = false
+	c.mu.Unlock()
+
+	c.speedMu.Lock()
+	c.clientSpeeds = make(map[string]*ClientSpeed)
+	c.inboundSpeeds = make(map[string]*ClientSpeed)
+	c.speedMu.Unlock()
+}
+
 // GetTraffic queries and returns incremental traffic usage for inbounds and clients, plus any online user emails
 func (c *Controller) GetTraffic() ([]*InboundTraffic, []*ClientTraffic, []string, error) {
 	c.mu.Lock()
@@ -236,9 +255,11 @@ func (c *Controller) GetTraffic() ([]*InboundTraffic, []*ClientTraffic, []string
 	clientMap := make(map[string]*ClientTraffic)
 	var onlineEmails []string
 	onlineSet := make(map[string]bool)
-	baselinePass := len(c.lastStats) == 0
+	stats := resp.GetStat()
+	baselinePass := !c.statsInitialized
+	c.statsInitialized = true
 
-	for _, stat := range resp.GetStat() {
+	for _, stat := range stats {
 		lastVal, exists := c.lastStats[stat.Name]
 		c.lastStats[stat.Name] = stat.Value
 
@@ -300,6 +321,15 @@ func (c *Controller) GetTraffic() ([]*InboundTraffic, []*ClientTraffic, []string
 				onlineEmails = append(onlineEmails, email)
 			}
 		}
+	}
+
+	// Prune stale stat baselines for deleted clients/inbounds
+	if n := len(stats); n > 0 && len(c.lastStats) > 2*n {
+		pruned := make(map[string]int64, n)
+		for _, stat := range stats {
+			pruned[stat.Name] = c.lastStats[stat.Name]
+		}
+		c.lastStats = pruned
 	}
 
 	inboundList := make([]*InboundTraffic, 0, len(tagMap))
@@ -410,14 +440,10 @@ func (c *Controller) IsClientOnline(email string) bool {
 	// 1. If client currently has positive speed, they are actively online right now
 	c.speedMu.RLock()
 	if c.clientSpeeds != nil {
-		if spd, ok := c.clientSpeeds[cleanEmail]; ok && spd != nil {
-			if time.Now().Unix()-spd.LastSeen <= 15 && (spd.UpSpeed > 0 || spd.DownSpeed > 0) {
-				c.speedMu.RUnlock()
-				return true
-			}
-		}
 		if spd, ok := c.clientSpeeds[lowerEmail]; ok && spd != nil {
-			if time.Now().Unix()-spd.LastSeen <= 15 && (spd.UpSpeed > 0 || spd.DownSpeed > 0) {
+			lastSeen := spd.LastSeenTime
+			isFresh := (!lastSeen.IsZero() && time.Since(lastSeen) <= 10*time.Second) || (lastSeen.IsZero() && time.Now().Unix()-spd.LastSeen <= 10)
+			if isFresh && (spd.UpSpeed > 0 || spd.DownSpeed > 0) {
 				c.speedMu.RUnlock()
 				return true
 			}
@@ -474,145 +500,188 @@ func (c *Controller) QueryTraffic() (map[string]*UserTraffic, error) {
 	return result, nil
 }
 
+// canonicalSpeedKey normalizes an email key for case-insensitive lookup without pointer aliasing
+func canonicalSpeedKey(email string) string {
+	return strings.ToLower(strings.TrimSpace(email))
+}
+
+func isSpeedEntryStale(spd *ClientSpeed, now time.Time, maxAge time.Duration) bool {
+	if spd == nil {
+		return true
+	}
+	if !spd.LastSeenTime.IsZero() {
+		return now.Sub(spd.LastSeenTime) > maxAge
+	}
+	return now.Unix()-spd.LastSeen > int64(maxAge.Seconds())
+}
+
 // UpdateClientSpeed registers a delta transfer for an email over dt seconds
 func (c *Controller) UpdateClientSpeed(email string, deltaUp, deltaDown int64, dt float64) {
+	key := canonicalSpeedKey(email)
+	if key == "" {
+		return
+	}
 	c.speedMu.Lock()
 	defer c.speedMu.Unlock()
 	if c.clientSpeeds == nil {
 		c.clientSpeeds = make(map[string]*ClientSpeed)
 	}
 	if dt <= 0 {
-		dt = 1.0
+		dt = 2.5
 	}
-	upSpd := float64(deltaUp) / dt
-	downSpd := float64(deltaDown) / dt
-	entry := &ClientSpeed{
-		UpSpeed:   upSpd,
-		DownSpeed: downSpd,
-		LastSeen:  time.Now().Unix(),
+	if dt < 0.2 {
+		dt = 0.2
 	}
-	c.clientSpeeds[email] = entry
-	c.clientSpeeds[strings.ToLower(email)] = entry
+	now := time.Now()
+	c.clientSpeeds[key] = &ClientSpeed{
+		UpSpeed:      float64(deltaUp) / dt,
+		DownSpeed:    float64(deltaDown) / dt,
+		LastSeen:     now.Unix(),
+		LastSeenTime: now,
+	}
 }
 
 // GetClientSpeed returns the latest up and down transfer rates (bytes/sec) for an email
 func (c *Controller) GetClientSpeed(email string) (float64, float64) {
+	key := canonicalSpeedKey(email)
+	if key == "" {
+		return 0, 0
+	}
 	c.speedMu.RLock()
 	defer c.speedMu.RUnlock()
 	if c.clientSpeeds == nil {
 		return 0, 0
 	}
-	spd, ok := c.clientSpeeds[email]
-	if !ok {
-		spd, ok = c.clientSpeeds[strings.ToLower(email)]
-	}
-	if ok && spd != nil {
-		// If last active was > 10s ago, speed drops to 0
-		if time.Now().Unix()-spd.LastSeen > 10 {
-			return 0, 0
-		}
+	spd, ok := c.clientSpeeds[key]
+	if ok && !isSpeedEntryStale(spd, time.Now(), 8*time.Second) {
 		return spd.UpSpeed, spd.DownSpeed
 	}
 	return 0, 0
 }
 
-// DecayClientSpeeds decays speeds gracefully for clients not present in active list
+// DecayClientSpeeds decays speeds for clients with zero traffic this cycle
 func (c *Controller) DecayClientSpeeds(activeThisTick []string) {
 	c.speedMu.Lock()
 	defer c.speedMu.Unlock()
 	if c.clientSpeeds == nil {
 		return
 	}
-	activeMap := make(map[string]bool)
+	activeMap := make(map[string]bool, len(activeThisTick))
 	for _, e := range activeThisTick {
-		activeMap[e] = true
+		if key := canonicalSpeedKey(e); key != "" {
+			activeMap[key] = true
+		}
 	}
-	now := time.Now().Unix()
-	for email, spd := range c.clientSpeeds {
-		if !activeMap[email] {
-			// If not seen for over 5s, decay down smoothly rather than immediate zeroing
-			if now-spd.LastSeen > 5 {
-				spd.UpSpeed *= 0.4
-				spd.DownSpeed *= 0.4
-				if spd.UpSpeed < 20 {
-					spd.UpSpeed = 0
-				}
-				if spd.DownSpeed < 20 {
-					spd.DownSpeed = 0
-				}
+	now := time.Now()
+	for key, spd := range c.clientSpeeds {
+		if activeMap[key] {
+			continue
+		}
+		var idle time.Duration
+		if !spd.LastSeenTime.IsZero() {
+			idle = now.Sub(spd.LastSeenTime)
+		} else {
+			idle = time.Duration(now.Unix()-spd.LastSeen) * time.Second
+		}
+		if idle > 6*time.Second {
+			spd.UpSpeed = 0
+			spd.DownSpeed = 0
+		} else if idle > 2*time.Second {
+			spd.UpSpeed *= 0.35
+			spd.DownSpeed *= 0.35
+			if spd.UpSpeed < 16 {
+				spd.UpSpeed = 0
 			}
-			// If not seen for over 60s, prune
-			if now-spd.LastSeen > 60 {
-				delete(c.clientSpeeds, email)
+			if spd.DownSpeed < 16 {
+				spd.DownSpeed = 0
 			}
+		}
+		if idle > 60*time.Second {
+			delete(c.clientSpeeds, key)
 		}
 	}
 }
 
 // UpdateInboundSpeed registers a delta transfer for an inbound tag over dt seconds
 func (c *Controller) UpdateInboundSpeed(tag string, deltaUp, deltaDown int64, dt float64) {
+	tag = strings.TrimSpace(tag)
+	if tag == "" {
+		return
+	}
 	c.speedMu.Lock()
 	defer c.speedMu.Unlock()
 	if c.inboundSpeeds == nil {
 		c.inboundSpeeds = make(map[string]*ClientSpeed)
 	}
 	if dt <= 0 {
-		dt = 1.0
+		dt = 2.5
 	}
-	upSpd := float64(deltaUp) / dt
-	downSpd := float64(deltaDown) / dt
-	entry := &ClientSpeed{
-		UpSpeed:   upSpd,
-		DownSpeed: downSpd,
-		LastSeen:  time.Now().Unix(),
+	if dt < 0.2 {
+		dt = 0.2
 	}
-	c.inboundSpeeds[tag] = entry
+	now := time.Now()
+	c.inboundSpeeds[tag] = &ClientSpeed{
+		UpSpeed:      float64(deltaUp) / dt,
+		DownSpeed:    float64(deltaDown) / dt,
+		LastSeen:     now.Unix(),
+		LastSeenTime: now,
+	}
 }
 
 // GetInboundSpeed returns the latest up and down transfer rates (bytes/sec) for an inbound tag
 func (c *Controller) GetInboundSpeed(tag string) (float64, float64) {
+	tag = strings.TrimSpace(tag)
 	c.speedMu.RLock()
 	defer c.speedMu.RUnlock()
 	if c.inboundSpeeds == nil {
 		return 0, 0
 	}
 	spd, ok := c.inboundSpeeds[tag]
-	if ok && spd != nil {
-		if time.Now().Unix()-spd.LastSeen > 10 {
-			return 0, 0
-		}
+	if ok && !isSpeedEntryStale(spd, time.Now(), 8*time.Second) {
 		return spd.UpSpeed, spd.DownSpeed
 	}
 	return 0, 0
 }
 
-// DecayInboundSpeeds decays speeds gracefully for inbounds not present in active list
+// DecayInboundSpeeds decays speeds for inbounds with zero traffic this cycle
 func (c *Controller) DecayInboundSpeeds(activeThisTick []string) {
 	c.speedMu.Lock()
 	defer c.speedMu.Unlock()
 	if c.inboundSpeeds == nil {
 		return
 	}
-	activeMap := make(map[string]bool)
+	activeMap := make(map[string]bool, len(activeThisTick))
 	for _, t := range activeThisTick {
-		activeMap[t] = true
+		if trimmed := strings.TrimSpace(t); trimmed != "" {
+			activeMap[trimmed] = true
+		}
 	}
-	now := time.Now().Unix()
+	now := time.Now()
 	for tag, spd := range c.inboundSpeeds {
-		if !activeMap[tag] {
-			if now-spd.LastSeen > 5 {
-				spd.UpSpeed *= 0.4
-				spd.DownSpeed *= 0.4
-				if spd.UpSpeed < 20 {
-					spd.UpSpeed = 0
-				}
-				if spd.DownSpeed < 20 {
-					spd.DownSpeed = 0
-				}
+		if activeMap[tag] {
+			continue
+		}
+		var idle time.Duration
+		if !spd.LastSeenTime.IsZero() {
+			idle = now.Sub(spd.LastSeenTime)
+		} else {
+			idle = time.Duration(now.Unix()-spd.LastSeen) * time.Second
+		}
+		if idle > 6*time.Second {
+			spd.UpSpeed = 0
+			spd.DownSpeed = 0
+		} else if idle > 2*time.Second {
+			spd.UpSpeed *= 0.35
+			spd.DownSpeed *= 0.35
+			if spd.UpSpeed < 16 {
+				spd.UpSpeed = 0
 			}
-			if now-spd.LastSeen > 60 {
-				delete(c.inboundSpeeds, tag)
+			if spd.DownSpeed < 16 {
+				spd.DownSpeed = 0
 			}
+		}
+		if idle > 60*time.Second {
+			delete(c.inboundSpeeds, tag)
 		}
 	}
 }

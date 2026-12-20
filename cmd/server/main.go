@@ -114,9 +114,11 @@ func main() {
 
 	// Start Xray Core Process
 	pm := xray.NewProcessManager(binPath, configPath, os.Stdout)
+	xrayFreshStart := false
 	if err := pm.Start(); err != nil {
 		logger.Warningf("NEXUS: failed to start xray core binary (expected if running without binary locally): %v", err)
 	} else {
+		xrayFreshStart = true
 		logger.Infof("NEXUS: xray core process started successfully")
 	}
 	defer pm.Stop()
@@ -127,6 +129,9 @@ func main() {
 	if err != nil {
 		logger.Warningf("NEXUS: failed to initialize Xray controller: %v", err)
 	} else {
+		if xrayFreshStart {
+			ctrl.ResetStatsBaseline()
+		}
 		defer ctrl.Close()
 	}
 
@@ -137,7 +142,10 @@ func main() {
 	go func() {
 		ticker := time.NewTicker(2500 * time.Millisecond)
 		defer ticker.Stop()
-		lastTickTime := time.Now()
+		lastSuccessTime := time.Now()
+		lastXrayPID := pm.GetPid()
+		var lastStatsErrLog time.Time
+		statsFailing := false
 
 		for range ticker.C {
 			if ctrl == nil {
@@ -145,11 +153,13 @@ func main() {
 			}
 
 			nowTime := time.Now()
-			dt := nowTime.Sub(lastTickTime).Seconds()
-			if dt <= 0 {
-				dt = 2.5
+			// Detect Xray core restart (from any path: API, config editor, restore, etc.)
+			// and reset stat baselines immediately so the new process's deltas are exact.
+			if curPID := pm.GetPid(); curPID != lastXrayPID {
+				lastXrayPID = curPID
+				ctrl.ResetStatsBaseline()
+				lastSuccessTime = nowTime
 			}
-			lastTickTime = nowTime
 
 			now := nowTime.Unix()
 			activeEmailsMap := make(map[string]bool)
@@ -158,8 +168,31 @@ func main() {
 			// 1. Query live traffic deltas from Xray core
 			inboundTraffics, clientTraffics, onlineStatsUsers, err := ctrl.GetTraffic()
 			if err != nil {
-				logger.Debugf("[Traffic] Failed to query stats: %v", err)
+				statsFailing = true
+				if time.Since(lastStatsErrLog) >= 15*time.Second {
+					logger.Warningf("[Traffic] Failed to query Xray stats at %s: %v", grpcAddr, err)
+					lastStatsErrLog = nowTime
+				}
+				// If stats polling has been failing past freshness window, decay stale speeds to 0
+				if nowTime.Sub(lastSuccessTime) > 8*time.Second {
+					ctrl.DecayClientSpeeds(nil)
+					ctrl.DecayInboundSpeeds(nil)
+				}
 			} else {
+				if statsFailing {
+					logger.Infof("[Traffic] Reconnected to Xray stats API at %s", grpcAddr)
+					statsFailing = false
+				}
+
+				dt := nowTime.Sub(lastSuccessTime).Seconds()
+				if dt <= 0 {
+					dt = 2.5
+				}
+				if dt < 0.2 {
+					dt = 0.2
+				}
+				lastSuccessTime = nowTime
+
 				for _, email := range onlineStatsUsers {
 					if email != "" {
 						activeEmailsMap[email] = true
@@ -170,7 +203,9 @@ func main() {
 				var activeInboundsThisTick []string
 				for _, inb := range inboundTraffics {
 					if inb.Up > 0 || inb.Down > 0 {
-						_ = db.AddInboundTraffic(inb.Tag, inb.Up, inb.Down)
+						if err := db.AddInboundTraffic(inb.Tag, inb.Up, inb.Down); err != nil {
+							logger.Warningf("[Traffic] Failed to save inbound traffic for %s: %v", inb.Tag, err)
+						}
 						ctrl.UpdateInboundSpeed(inb.Tag, inb.Up, inb.Down, dt)
 						activeInboundsThisTick = append(activeInboundsThisTick, inb.Tag)
 					}
@@ -182,14 +217,15 @@ func main() {
 					if ct.Up > 0 || ct.Down > 0 {
 						activeEmailsMap[ct.Email] = true
 						activeThisTick = append(activeThisTick, ct.Email)
-						_ = db.AddClientTraffic(ct.Email, ct.Up, ct.Down, now)
+						if err := db.AddClientTraffic(ct.Email, ct.Up, ct.Down, now); err != nil {
+							logger.Warningf("[Traffic] Failed to save client traffic for %s: %v", ct.Email, err)
+						}
 						ctrl.UpdateClientSpeed(ct.Email, ct.Up, ct.Down, dt)
 					}
 				}
+				// Decay speeds for clients with zero traffic this cycle
+				ctrl.DecayClientSpeeds(activeThisTick)
 			}
-
-			// Decay speeds for clients with zero traffic this cycle
-			ctrl.DecayClientSpeeds(activeThisTick)
 
 			// 2. Query currently connected users & client source IPs from Xray (StatsUserOnline)
 			onlineUsers, userIPs, err := ctrl.GetOnlineUsersWithIPs()

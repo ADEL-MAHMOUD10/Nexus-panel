@@ -99,14 +99,14 @@ export const TrafficChart: React.FC<TrafficChartProps> = ({
                           <span className="w-1.5 h-1.5 rounded-full bg-blue-500"></span>
                           Down:
                         </span>
-                        <span className="font-semibold text-zinc-200">{Number(payload[0]?.value || 0).toFixed(1)} KB/s</span>
+                        <span className="font-semibold text-zinc-200">{formatSpeed(Number(payload[0]?.value || 0) * 1024)}</span>
                       </div>
                       <div className="text-emerald-400 flex items-center justify-between gap-5 mt-1">
                         <span className="flex items-center gap-1.5 text-zinc-400">
                           <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
                           Up:
                         </span>
-                        <span className="font-semibold text-zinc-200">{Number(payload[1]?.value || 0).toFixed(1)} KB/s</span>
+                        <span className="font-semibold text-zinc-200">{formatSpeed(Number(payload[1]?.value || 0) * 1024)}</span>
                       </div>
                     </div>
                   );
